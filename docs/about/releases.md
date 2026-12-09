@@ -11,6 +11,9 @@
   ([#163](https://github.com/zarr-developers/VirtualiZarr/issues/163),
   [#872](https://github.com/zarr-developers/VirtualiZarr/issues/872)).
   By [Ben Dichter](https://github.com/bendichter).
+- New `ManifestStore.to_kerchunk`, which writes kerchunk references for every group and array in a `ManifestStore`
+  without going through xarray, so it also works for Zarr hierarchies that xarray can't represent, such as AnnData
+  stores. By [Selman Özleyen](https://github.com/selmanozleyen).
 
 ### Breaking changes
 
@@ -26,6 +29,10 @@
   bytes, so reading the sliced array failed with *"cannot reshape array"*.
   Closes [#1153](https://github.com/zarr-developers/VirtualiZarr/issues/1153).
   By [Raphael Fakhri](https://github.com/RaphaelFakhri).
+- Writing kerchunk references with `zarr_format=2` now raises for sharded arrays instead of writing references that
+  can't be read, and the chunk of a 0-d array (virtual or loaded) is now written under the key `0`, which Zarr format 2
+  expects.
+  By [Selman Özleyen](https://github.com/selmanozleyen).
 
 ### Documentation
 

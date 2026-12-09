@@ -1,6 +1,7 @@
 import base64
 import json
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, Literal, cast
 
 import numpy as np
@@ -16,7 +17,7 @@ from zarr.core.metadata import ArrayV3Metadata
 from zarr.core.metadata.v2 import ArrayV2Metadata
 from zarr.dtype import parse_data_type
 
-from virtualizarr.manifests import ManifestArray
+from virtualizarr.manifests import ManifestArray, ManifestGroup
 from virtualizarr.manifests.manifest import join
 from virtualizarr.manifests.utils import create_v3_array_metadata
 from virtualizarr.types.kerchunk import KerchunkArrRefs, KerchunkStoreRefs
@@ -117,24 +118,10 @@ def dataset_to_kerchunk_refs(
         }
         all_arr_refs.update(prepended_with_var_name)
 
-    group_refs: dict[str, Any]
-    if zarr_format == 3:
-        group_metadata = {
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": _json_safe(attrs),
-        }
-        group_refs = {"zarr.json": json.dumps(group_metadata, separators=(",", ":"))}
-    else:
-        group_refs = {
-            ".zgroup": '{"zarr_format":2}',
-            ".zattrs": ujson.dumps(attrs),
-        }
-
     ds_refs = {
         "version": 1,
         "refs": {
-            **group_refs,
+            **_group_refs(attrs, zarr_format),
             **all_arr_refs,
         },
     }
@@ -142,11 +129,123 @@ def dataset_to_kerchunk_refs(
     return cast(KerchunkStoreRefs, ds_refs)
 
 
+def _manifest_group_to_kerchunk_refs(
+    group: ManifestGroup, zarr_format: Literal[2, 3] = 2
+) -> KerchunkStoreRefs:
+    """Kerchunk references for a ManifestGroup and everything below it."""
+    if zarr_format not in (2, 3):
+        raise ValueError(f"zarr_format must be 2 or 3, but got {zarr_format}")
+    return cast(
+        KerchunkStoreRefs,
+        {"version": 1, "refs": _manifest_group_refs(group, zarr_format)},
+    )
+
+
+def _manifest_group_refs(
+    group: ManifestGroup, zarr_format: Literal[2, 3]
+) -> dict[str, Any]:
+    refs: dict[str, Any] = _group_refs(group.metadata.attributes, zarr_format)
+    for name, marr in group.arrays.items():
+        arr_refs: dict[str, Any] = _manifest_array_chunk_refs(marr, zarr_format)
+        if zarr_format == 3:
+            arr_refs["zarr.json"] = to_kerchunk_json_v3(marr.metadata)
+        else:
+            arr_refs[".zarray"] = to_kerchunk_json(
+                convert_v3_to_v2_metadata(marr.metadata)
+            )
+            zattrs = dict(marr.metadata.attributes)
+            if marr.metadata.dimension_names is not None:
+                zattrs["_ARRAY_DIMENSIONS"] = list(marr.metadata.dimension_names)
+            arr_refs[".zattrs"] = json.dumps(
+                zattrs, separators=(",", ":"), cls=NumpyEncoder
+            )
+        refs.update({f"{name}/{key}": val for key, val in arr_refs.items()})
+    for name, subgroup in group.groups.items():
+        sub_refs = _manifest_group_refs(subgroup, zarr_format)
+        refs.update({f"{name}/{key}": val for key, val in sub_refs.items()})
+    return refs
+
+
+def _group_refs(attrs: dict[str, Any], zarr_format: Literal[2, 3]) -> dict[str, str]:
+    if zarr_format == 3:
+        group_metadata = {
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": _json_safe(attrs),
+        }
+        return {"zarr.json": json.dumps(group_metadata, separators=(",", ":"))}
+    zattrs = json.dumps(attrs, separators=(",", ":"), cls=NumpyEncoder)
+    return {".zgroup": '{"zarr_format":2}', ".zattrs": zattrs}
+
+
+def write_kerchunk_refs(
+    refs: KerchunkStoreRefs,
+    *,
+    filepath: str | Path | None,
+    format: Literal["dict", "json", "parquet"],
+    record_size: int,
+    categorical_threshold: int,
+    zarr_format: Literal[2, 3],
+) -> KerchunkStoreRefs | None:
+    """Return kerchunk references as a dict, or write them to a JSON or parquet file."""
+    if zarr_format == 3 and format == "parquet":
+        raise NotImplementedError(
+            "Kerchunk parquet references can only hold Zarr format 2 metadata; "
+            "use format='json' or format='dict' with zarr_format=3"
+        )
+    if format == "dict":
+        return refs
+    if format not in ("json", "parquet"):
+        raise ValueError(f"Unrecognized output format: {format}")
+    if filepath is None:
+        raise ValueError(f"Filepath must be provided when format is '{format}'")
+
+    if format == "json":
+        with open(filepath, "w") as json_file:
+            ujson.dump(refs, json_file)
+    else:
+        from kerchunk.df import refs_to_dataframe
+
+        refs_to_dataframe(
+            refs,
+            url=str(filepath),
+            record_size=record_size,
+            categorical_threshold=categorical_threshold,
+        )
+    return None
+
+
 def remove_file_uri_prefix(path: str):
     if path.startswith("file:///"):
         return path.removeprefix("file://")
     else:
         return path
+
+
+def _manifest_array_chunk_refs(
+    marr: ManifestArray, zarr_format: Literal[2, 3]
+) -> dict[str, str | list[str | int]]:
+    """Kerchunk references for every chunk of a ManifestArray, keyed by chunk key."""
+    arr_refs: dict[str, str | list[str | int]] = {}
+    for chunk_key, entry in marr.manifest.dict().items():
+        if zarr_format == 3:
+            indices = tuple(int(i) for i in chunk_key.split(".")) if marr.ndim else ()
+            ref_key = marr.metadata.encode_chunk_key(indices)
+        else:
+            # Zarr format 2 keys the single chunk of a 0-d array "0", not ""
+            ref_key = str(chunk_key) if marr.ndim else "0"
+        if "data" in entry:
+            # Inlined chunk: emit as kerchunk's `base64:<b64>` form.
+            arr_refs[ref_key] = (b"base64:" + base64.b64encode(entry["data"])).decode(
+                "utf-8"
+            )
+        else:
+            arr_refs[ref_key] = [
+                remove_file_uri_prefix(entry["path"]),
+                entry["offset"],
+                entry["length"],
+            ]
+    return arr_refs
 
 
 def variable_to_kerchunk_arr_refs(
@@ -165,27 +264,7 @@ def variable_to_kerchunk_arr_refs(
 
     if isinstance(var.data, ManifestArray):
         marr = var.data
-
-        arr_refs: dict[str, str | list[str | int]] = {}
-        for chunk_key, entry in marr.manifest.dict().items():
-            if zarr_format == 3:
-                indices = (
-                    tuple(int(i) for i in chunk_key.split(".")) if marr.ndim else ()
-                )
-                ref_key = marr.metadata.encode_chunk_key(indices)
-            else:
-                ref_key = str(chunk_key)
-            if "data" in entry:
-                # Inlined chunk: emit as kerchunk's `base64:<b64>` form.
-                arr_refs[ref_key] = (
-                    b"base64:" + base64.b64encode(entry["data"])
-                ).decode("utf-8")
-            else:
-                arr_refs[ref_key] = [
-                    remove_file_uri_prefix(entry["path"]),
-                    entry["offset"],
-                    entry["length"],
-                ]
+        arr_refs = _manifest_array_chunk_refs(marr, zarr_format)
         zattrs = {**var.attrs, **var.encoding}
         if zarr_format == 3:
             array_v3_metadata = marr.metadata
@@ -240,8 +319,8 @@ def variable_to_kerchunk_arr_refs(
             }
         else:
             # TODO can this be generalized to save individual chunks of a dask array?
-            # TODO will this fail for a scalar?
-            arr_refs = {join(0 for _ in np_arr.shape): inlined_data}
+            # Zarr format 2 keys the single chunk of a 0-d array "0", not ""
+            arr_refs = {join(0 for _ in np_arr.shape) or "0": inlined_data}
 
             array_v2_metadata = ArrayV2Metadata(
                 chunks=np_arr.shape,

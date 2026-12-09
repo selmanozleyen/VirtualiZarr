@@ -16,7 +16,7 @@ import xarray as xr
 
 from virtualizarr.manifests import ManifestArray
 from virtualizarr.types.kerchunk import KerchunkStoreRefs
-from virtualizarr.writers.kerchunk import dataset_to_kerchunk_refs
+from virtualizarr.writers.kerchunk import dataset_to_kerchunk_refs, write_kerchunk_refs
 
 if TYPE_CHECKING:
     from icechunk import IcechunkStore  # type: ignore[import-not-found]
@@ -216,43 +216,15 @@ class _VirtualiZarrDatasetAccessor:
         ----------
         https://fsspec.github.io/kerchunk/spec.html
         """
-        if zarr_format == 3 and format == "parquet":
-            raise NotImplementedError(
-                "Kerchunk parquet references can only hold Zarr format 2 metadata; "
-                "use format='json' or format='dict' with zarr_format=3"
-            )
-
         refs = dataset_to_kerchunk_refs(self.ds, zarr_format=zarr_format)
-
-        if format == "dict":
-            return refs
-        elif format == "json":
-            import ujson
-
-            if filepath is None:
-                raise ValueError("Filepath must be provided when format is 'json'")
-
-            with open(filepath, "w") as json_file:
-                ujson.dump(refs, json_file)
-
-            return None
-        elif format == "parquet":
-            from kerchunk.df import refs_to_dataframe
-
-            if isinstance(filepath, Path):
-                url = str(filepath)
-            elif isinstance(filepath, str):
-                url = filepath
-
-            refs_to_dataframe(
-                refs,
-                url=url,
-                record_size=record_size,
-                categorical_threshold=categorical_threshold,
-            )
-            return None
-        else:
-            raise ValueError(f"Unrecognized output format: {format}")
+        return write_kerchunk_refs(
+            refs,
+            filepath=filepath,
+            format=format,
+            record_size=record_size,
+            categorical_threshold=categorical_threshold,
+            zarr_format=zarr_format,
+        )
 
     def rename_paths(
         self,
