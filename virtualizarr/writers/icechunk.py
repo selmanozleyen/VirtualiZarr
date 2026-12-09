@@ -2,7 +2,16 @@ import asyncio
 import dataclasses
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Iterable, List, Literal, Optional, Union, cast
+from typing import (
+    TYPE_CHECKING,
+    Iterable,
+    Iterator,
+    List,
+    Literal,
+    Optional,
+    Union,
+    cast,
+)
 
 import numpy as np
 import xarray as xr
@@ -13,6 +22,7 @@ from zarr.core.buffer import default_buffer_prototype
 from zarr.core.chunk_key_encodings import DefaultChunkKeyEncoding
 from zarr.core.metadata.v3 import ArrayV3Metadata
 from zarr.core.sync import sync
+from zarr.storage import StorePath  # type: ignore[import-untyped]
 
 from virtualizarr.codecs import extract_codecs, get_codecs
 from virtualizarr.manifests import ChunkManifest, ManifestArray
@@ -32,6 +42,8 @@ if TYPE_CHECKING:
         IcechunkStore,  # type: ignore[import-not-found]
         RepositoryConfig,  # type: ignore[import-not-found]
     )
+
+    from virtualizarr.manifests import ManifestGroup
 
 
 ENCODING_KEYS = {"_FillValue", "missing_value", "scale_factor", "add_offset"}
@@ -61,6 +73,34 @@ def _resolve_mode(
         return "r+"
 
     return mode or "w-"
+
+
+def _check_writer_args(
+    store: "IcechunkStore", *, group: object = None, last_updated_at: object
+) -> None:
+    """Raise if the arguments shared by the Icechunk writers are invalid."""
+    try:
+        from icechunk import IcechunkStore  # type: ignore[import-not-found]
+    except ImportError:
+        raise ImportError(
+            "The 'icechunk' library is required to use this function"
+        ) from None
+
+    if not isinstance(store, IcechunkStore):
+        raise TypeError(
+            f"store: expected type IcechunkStore, but got type {type(store)}"
+        )
+    if not isinstance(group, (type(None), str)):
+        raise TypeError(
+            f"group: expected type Optional[str], but got type {type(group)}"
+        )
+    if not isinstance(last_updated_at, (type(None), datetime)):
+        raise TypeError(
+            "last_updated_at: expected type Optional[datetime],"
+            f" but got type {type(last_updated_at)}"
+        )
+    if store.read_only:
+        raise ValueError("supplied store is read-only")
 
 
 def virtual_dataset_to_icechunk(
@@ -126,24 +166,7 @@ def virtual_dataset_to_icechunk(
     ValueError
         If the store is read-only.
     """
-    try:
-        from icechunk import IcechunkStore  # type: ignore[import-not-found]
-        from zarr.storage import StorePath  # type: ignore[import-untyped]
-    except ImportError:
-        raise ImportError(
-            "The 'icechunk' and 'zarr' version 3 libraries are required to use this function"
-        ) from None
-
-    if not isinstance(store, IcechunkStore):
-        raise TypeError(
-            f"store: expected type IcechunkStore, but got type {type(store)}"
-        )
-
-    if not isinstance(group, (type(None), str)):
-        raise TypeError(
-            f"group: expected type Optional[str], but got type {type(group)}"
-        )
-
+    _check_writer_args(store, group=group, last_updated_at=last_updated_at)
     open_mode = _resolve_mode(mode, append_dim=append_dim, region=region)
 
     if not isinstance(append_dim, (type(None), str)):
@@ -156,15 +179,6 @@ def virtual_dataset_to_icechunk(
             "region: expected type Optional[Literal['auto'] | Mapping[str, Literal['auto'] | slice]],"
             f" but got type {type(last_updated_at)}"
         )
-
-    if not isinstance(last_updated_at, (type(None), datetime)):
-        raise TypeError(
-            "last_updated_at: expected type Optional[datetime],"
-            f" but got type {type(last_updated_at)}"
-        )
-
-    if store.read_only:
-        raise ValueError("supplied store is read-only")
 
     if append_dim and append_dim not in vds.dims:
         raise ValueError(
@@ -245,31 +259,10 @@ def virtual_datatree_to_icechunk(
     ValueError
         If the store is read-only.
     """
-    try:
-        from icechunk import IcechunkStore  # type: ignore[import-not-found]
-        from zarr.storage import StorePath  # type: ignore[import-untyped]
-    except ImportError:
-        raise ImportError(
-            "The 'icechunk' and 'zarr' version 3 libraries are required to use this function"
-        ) from None
-
-    if not isinstance(store, IcechunkStore):
-        raise TypeError(
-            f"store: expected type IcechunkStore, but got type {type(store)}"
-        )
-
+    _check_writer_args(store, last_updated_at=last_updated_at)
     open_mode = _resolve_mode(
         mode, append_dim=kwargs.get("append_dim"), region=kwargs.get("region")
     )
-
-    if not isinstance(last_updated_at, (type(None), datetime)):
-        raise TypeError(
-            "last_updated_at: expected type datetime,"
-            f" but got type {type(last_updated_at)}"
-        )
-
-    if store.read_only:
-        raise ValueError("supplied store is read-only")
 
     def node_to_vds(node: xr.DataTree) -> xr.Dataset:
         tree = cast(xr.DataTree, node)  # subtree is typed as Unknown
@@ -304,6 +297,76 @@ def virtual_datatree_to_icechunk(
         )
 
 
+def _manifest_group_to_icechunk(
+    manifest_group: "ManifestGroup",
+    store: "IcechunkStore",
+    *,
+    group: Optional[str] = None,
+    mode: Optional[Literal["w", "w-", "a"]] = None,
+    validate_containers: bool = True,
+    last_updated_at: Optional[datetime] = None,
+) -> None:
+    """Implementation of [ManifestStore.to_icechunk][virtualizarr.manifests.ManifestStore.to_icechunk]."""
+    _check_writer_args(store, group=group, last_updated_at=last_updated_at)
+    open_mode = _resolve_mode(mode)
+
+    if validate_containers:
+        validate_manifest_array_containers(
+            store.session.config, list(_iter_manifest_arrays(manifest_group))
+        )
+
+    _write_manifest_group_to_icechunk(
+        manifest_group,
+        store=store,
+        path=group or "",
+        mode=open_mode,
+        last_updated_at=last_updated_at,
+    )
+
+
+def _iter_manifest_arrays(manifest_group: "ManifestGroup") -> Iterator[ManifestArray]:
+    yield from manifest_group.arrays.values()
+    for subgroup in manifest_group.groups.values():
+        yield from _iter_manifest_arrays(subgroup)
+
+
+def _write_manifest_group_to_icechunk(
+    manifest_group: "ManifestGroup",
+    *,
+    store: "IcechunkStore",
+    path: str,
+    mode: Literal["w", "w-", "a", "r+"],
+    last_updated_at: Optional[datetime],
+) -> None:
+    zarr_group = open_group(
+        StorePath(store, path=path), mode=mode, zarr_format=3, use_consolidated=False
+    )
+    zarr_group.update_attributes(manifest_group.metadata.attributes)
+
+    for name, marr in manifest_group.arrays.items():
+        arr = _require_array(
+            zarr_group, name, marr.metadata, marr.metadata.dimension_names
+        )
+        arr.update_attributes(marr.metadata.attributes)
+        write_manifest_to_icechunk(
+            store=store,
+            group=zarr_group,
+            arr_name=name,
+            manifest=marr.manifest,
+            chunk_index_offsets=(0,) * marr.ndim,
+            last_updated_at=last_updated_at,
+        )
+
+    for name, subgroup in manifest_group.groups.items():
+        _write_manifest_group_to_icechunk(
+            subgroup,
+            store=store,
+            path=f"{path}/{name}" if path else name,
+            mode=mode,
+            last_updated_at=last_updated_at,
+        )
+
+
 # TODO ideally I would be able to just call some Icechunk API to do this (see https://github.com/earth-mover/icechunk/issues/1167)
 def validate_virtual_chunk_containers(
     config: "RepositoryConfig", virtual_datasets: Iterable[xr.Dataset]
@@ -316,6 +379,13 @@ def validate_virtual_chunk_containers(
         for var in dataset.variables.values()
         if isinstance(var.data, ManifestArray)
     ]
+    validate_manifest_array_containers(config, manifestarrays)
+
+
+def validate_manifest_array_containers(
+    config: "RepositoryConfig", manifestarrays: list[ManifestArray]
+) -> None:
+    """Check that all refs of the given ManifestArrays have corresponding virtual chunk containers."""
 
     # get the prefixes of all virtual chunk containers
     if config.virtual_chunk_containers is None:
@@ -325,7 +395,7 @@ def validate_virtual_chunk_containers(
         supported_prefixes = set(config.virtual_chunk_containers.keys())
 
     # fastpath for common case that no virtual chunk containers have been set
-    if manifestarrays and not supported_prefixes:
+    if len(manifestarrays) > 0 and len(supported_prefixes) == 0:
         raise ValueError("No Virtual Chunk Containers set")
 
     # check all refs against existing virtual chunk containers
@@ -573,22 +643,7 @@ def write_virtual_variable_to_icechunk(
             chunk_offsets.append(start // chunk_size)
     else:
         chunk_offsets = [0 for _ in dims]
-        filters, serializer, compressors = extract_codecs(metadata.inner_codecs)
-        array_kwargs = dict(
-            shape=metadata.shape,
-            chunks=metadata.chunks,
-            shards=metadata.shards,
-            dtype=metadata.data_type.to_native_dtype(),
-            filters=filters,
-            compressors=compressors,
-            serializer=serializer,
-            dimension_names=var.dims,
-            fill_value=metadata.fill_value,
-        )
-        existing = group.get(name)
-        if isinstance(existing, Array):
-            _check_existing_array_matches(existing, metadata, dims)
-        arr = group.require_array(name=name, **array_kwargs)
+        arr = _require_array(group, name, metadata, dims)
 
         update_attributes(arr, var.attrs, encoding=var.encoding)
 
@@ -602,8 +657,35 @@ def write_virtual_variable_to_icechunk(
     )
 
 
+def _require_array(
+    group: Group,
+    name: str,
+    metadata: ArrayV3Metadata,
+    dimension_names: Optional[Iterable[Optional[str]]],
+) -> Array:
+    """Create the array, or check that an existing one has the same metadata."""
+    existing = group.get(name)
+    if isinstance(existing, Array):
+        _check_existing_array_matches(existing, metadata, dimension_names)
+    filters, serializer, compressors = extract_codecs(metadata.inner_codecs)
+    return group.require_array(
+        name=name,
+        shape=metadata.shape,
+        chunks=metadata.chunks,
+        shards=metadata.shards,
+        dtype=metadata.data_type.to_native_dtype(),
+        filters=filters,
+        compressors=compressors,
+        serializer=serializer,
+        dimension_names=dimension_names,
+        fill_value=metadata.fill_value,
+    )
+
+
 def _check_existing_array_matches(
-    existing: Array, metadata: ArrayV3Metadata, dimension_names: list[str]
+    existing: Array,
+    metadata: ArrayV3Metadata,
+    dimension_names: Optional[Iterable[Optional[str]]],
 ) -> None:
     """
     Raise if an existing array has different metadata, apart from attributes, than ``metadata``.
@@ -620,7 +702,9 @@ def _check_existing_array_matches(
     # serializes NaN to the string "NaN".
     # TODO: compare the metadata objects directly once zarr>=3.3.0 is the minimum version.
     requested = dataclasses.replace(
-        metadata, attributes={}, dimension_names=tuple(dimension_names)
+        metadata,
+        attributes={},
+        dimension_names=None if dimension_names is None else tuple(dimension_names),
     ).to_dict()
     stored = dataclasses.replace(existing.metadata, attributes={}).to_dict()
     differing = sorted(
