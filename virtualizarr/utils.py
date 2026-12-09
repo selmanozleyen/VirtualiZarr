@@ -19,7 +19,7 @@ from typing import (
 )
 
 from zarr.abc.codec import ArrayBytesCodec
-from zarr.codecs import VLenUTF8Codec
+from zarr.codecs import ShardingCodec, VLenUTF8Codec
 from zarr.core.metadata import ArrayV2Metadata, ArrayV3Metadata
 from zarr.dtype import data_type_registry
 
@@ -130,6 +130,11 @@ def convert_v3_to_v2_metadata(
         The metadata object in v2 format.
     """
 
+    if any(isinstance(codec, ShardingCodec) for codec in v3_metadata.codecs):
+        raise NotImplementedError(
+            "Can't convert the metadata of a sharded array to Zarr format 2, "
+            "which has no sharding"
+        )
     # TODO: Check that all ArrayBytesCodecs should in fact be excluded for V2 metadata storage.
     v2_codecs = [
         zarr_codec_config_to_v2(get_codec_config(codec))

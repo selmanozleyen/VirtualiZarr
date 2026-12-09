@@ -578,3 +578,39 @@ def test_warn_if_no_virtual_vars():
     non_virtual_ds = xr.Dataset({"foo": ("x", [10, 20, 30]), "x": ("x", [1, 2, 3])})
     with pytest.warns(UserWarning, match="non-virtual"):
         non_virtual_ds.vz.to_kerchunk()
+
+
+def test_convert_v3_to_v2_metadata_sharded_raises():
+    import zarr
+
+    sharded = zarr.create_array({}, shape=(8,), chunks=(2,), shards=(4,), dtype="i8")
+    with pytest.raises(NotImplementedError, match="sharding"):
+        convert_v3_to_v2_metadata(sharded.metadata)
+
+
+def test_0d_virtual_array_zarr_format_2(tmp_path):
+    import fsspec
+    import zarr
+
+    (tmp_path / "n.bin").write_bytes(np.int64(7).tobytes())
+    manifest = ChunkManifest.from_arrays(
+        paths=np.asarray(f"file://{tmp_path}/n.bin", dtype=np.dtypes.StringDType()),
+        offsets=np.asarray(0, dtype=np.uint64),
+        lengths=np.asarray(8, dtype=np.uint64),
+    )
+    metadata = create_v3_array_metadata(
+        shape=(), data_type=np.dtype("<i8"), chunk_shape=(), codecs=[]
+    )
+    ds = Dataset({"n": ((), ManifestArray(chunkmanifest=manifest, metadata=metadata))})
+
+    refs = ds.vz.to_kerchunk(format="dict", zarr_format=2)
+
+    mapper = fsspec.filesystem("reference", fo=refs).get_mapper("n")
+    assert zarr.open_array(mapper, mode="r", zarr_format=2)[...] == 7
+
+
+def test_0d_loaded_variable_zarr_format_2():
+    ds = xr.Dataset({"n": ((), np.int64(7))})
+    with pytest.warns(UserWarning, match="non-virtual"):
+        refs = ds.vz.to_kerchunk(format="dict", zarr_format=2)
+    assert "n/0" in refs["refs"]

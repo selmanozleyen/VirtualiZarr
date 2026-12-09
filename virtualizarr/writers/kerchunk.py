@@ -173,6 +173,9 @@ def variable_to_kerchunk_arr_refs(
                     tuple(int(i) for i in chunk_key.split(".")) if marr.ndim else ()
                 )
                 ref_key = marr.metadata.encode_chunk_key(indices)
+            elif marr.ndim == 0:
+                # Zarr format 2 keys the single chunk of a 0-d array "0", not ""
+                ref_key = "0"
             else:
                 ref_key = str(chunk_key)
             if "data" in entry:
@@ -240,8 +243,11 @@ def variable_to_kerchunk_arr_refs(
             }
         else:
             # TODO can this be generalized to save individual chunks of a dask array?
-            # TODO will this fail for a scalar?
-            arr_refs = {join(0 for _ in np_arr.shape): inlined_data}
+            if np_arr.ndim == 0:
+                # Zarr format 2 keys the single chunk of a 0-d array "0", not ""
+                arr_refs = {"0": inlined_data}
+            else:
+                arr_refs = {join(0 for _ in np_arr.shape): inlined_data}
 
             array_v2_metadata = ArrayV2Metadata(
                 chunks=np_arr.shape,
