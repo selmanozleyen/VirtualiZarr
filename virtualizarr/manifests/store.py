@@ -331,11 +331,6 @@ class ManifestStore(Store):
         """
         Write every group and array in this store to an Icechunk store as plain Zarr nodes.
 
-        Unlike [to_virtual_datatree][virtualizarr.manifests.ManifestStore.to_virtual_datatree]
-        followed by ``.vz.to_icechunk``, this does not go through xarray, so it works for any
-        Zarr hierarchy: arrays need no dimension names, arrays in one group can have unrelated
-        shapes, and group and array attributes are written exactly as they are.
-
         Parameters
         ----------
         store
@@ -364,9 +359,8 @@ class ManifestStore(Store):
         ContainsGroupError
             If ``mode`` is ``"w-"`` and a group already exists.
         ValueError
-            If the store is read-only, if a virtual chunk refers to a location outside the
-            virtual chunk containers, or if ``mode`` is ``"a"`` and an existing array has
-            different metadata.
+            If the store is read-only, a chunk is outside the virtual chunk containers,
+            or ``mode="a"`` meets an existing array with different metadata.
         """
         from virtualizarr.writers.icechunk import _manifest_group_to_icechunk
 
