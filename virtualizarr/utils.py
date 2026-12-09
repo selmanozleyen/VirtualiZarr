@@ -132,8 +132,8 @@ def convert_v3_to_v2_metadata(
 
     if any(isinstance(codec, ShardingCodec) for codec in v3_metadata.codecs):
         raise NotImplementedError(
-            "Zarr format 2 has no sharding, so a sharded array can't be converted to "
-            "Zarr format 2 metadata; use zarr_format=3 instead"
+            "Can't convert the metadata of a sharded array to Zarr format 2, "
+            "which has no sharding"
         )
     # TODO: Check that all ArrayBytesCodecs should in fact be excluded for V2 metadata storage.
     v2_codecs = [
