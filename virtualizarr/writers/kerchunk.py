@@ -150,9 +150,11 @@ def _manifest_group_refs(
         if zarr_format == 3:
             arr_refs["zarr.json"] = to_kerchunk_json_v3(marr.metadata)
         else:
-            arr_refs[".zarray"] = to_kerchunk_json(
-                convert_v3_to_v2_metadata(marr.metadata)
+            # the attributes go in .zattrs, not .zarray
+            v2_metadata = convert_v3_to_v2_metadata(
+                replace(marr.metadata, attributes={})
             )
+            arr_refs[".zarray"] = to_kerchunk_json(v2_metadata)
             zattrs = dict(marr.metadata.attributes)
             if marr.metadata.dimension_names is not None:
                 zattrs["_ARRAY_DIMENSIONS"] = list(marr.metadata.dimension_names)
@@ -174,8 +176,7 @@ def _group_refs(attrs: dict[str, Any], zarr_format: Literal[2, 3]) -> dict[str, 
             "attributes": _json_safe(attrs),
         }
         return {"zarr.json": json.dumps(group_metadata, separators=(",", ":"))}
-    zattrs = json.dumps(attrs, separators=(",", ":"), cls=NumpyEncoder)
-    return {".zgroup": '{"zarr_format":2}', ".zattrs": zattrs}
+    return {".zgroup": '{"zarr_format":2}', ".zattrs": ujson.dumps(attrs)}
 
 
 def write_kerchunk_refs(

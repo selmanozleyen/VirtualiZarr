@@ -1,7 +1,10 @@
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+import zarr
 from obspec_utils.registry import ObjectStoreRegistry
 from obstore.store import LocalStore
 from xarray import Dataset
@@ -9,7 +12,7 @@ from zarr.core.metadata.v2 import ArrayV2Metadata
 
 from virtualizarr.manifests import ChunkManifest, ManifestArray
 from virtualizarr.manifests.utils import create_v3_array_metadata
-from virtualizarr.parsers import KerchunkJSONParser, KerchunkParquetParser
+from virtualizarr.parsers import KerchunkJSONParser, KerchunkParquetParser, ZarrParser
 from virtualizarr.tests import requires_fastparquet, requires_kerchunk
 from virtualizarr.utils import convert_v3_to_v2_metadata, kerchunk_refs_as_json
 
@@ -621,10 +624,6 @@ class TestManifestStoreToKerchunk:
 
     @pytest.fixture
     def manifest_store(self, tmp_path, local_registry):
-        import zarr
-
-        from virtualizarr.parsers import ZarrParser
-
         root = zarr.open_group(tmp_path / "src.zarr", mode="w", zarr_format=3)
         root.attrs["kind"] = "root"
         csr = root.create_group("X")
@@ -641,45 +640,53 @@ class TestManifestStoreToKerchunk:
         scalar.attrs["column-order"] = ["only_one"]
         return ZarrParser()(url=f"file://{tmp_path}/src.zarr", registry=local_registry)
 
-    @pytest.mark.parametrize("zarr_format", [2, 3])
-    def test_roundtrip(self, manifest_store, zarr_format, tmp_path):
+    @pytest.mark.parametrize(
+        "format, zarr_format",
+        [
+            ("dict", 2),
+            ("dict", 3),
+            ("json", 3),
+            pytest.param("parquet", 2, marks=[requires_kerchunk, requires_fastparquet]),
+        ],
+    )
+    def test_roundtrip(self, manifest_store, format, zarr_format, tmp_path):
         import fsspec
-        import zarr
 
-        refs = manifest_store.to_kerchunk(zarr_format=zarr_format)
+        filepath = None if format == "dict" else tmp_path / f"refs.{format}"
+        refs = manifest_store.to_kerchunk(
+            filepath, format=format, zarr_format=zarr_format
+        )
 
-        mapper = fsspec.filesystem("reference", fo=refs).get_mapper("")
-        actual = zarr.open_group(mapper, mode="r", zarr_format=zarr_format)
+        fs = fsspec.filesystem(
+            "reference", fo=refs or str(filepath), remote_protocol="file"
+        )
+        actual = zarr.open_group(fs.get_mapper(""), mode="r", zarr_format=zarr_format)
         expected = zarr.open_group(tmp_path / "src.zarr", mode="r")
         assert dict(actual.attrs) == {"kind": "root"}
         assert list(actual["obsm"].group_keys()) == ["empty"]
         assert dict(actual["X"].attrs) == dict(expected["X"].attrs)
         for path in ["X/data", "X/indptr", "scalar"]:
             np.testing.assert_array_equal(actual[path][...], expected[path][...])
-        # no xarray-only attributes, and one-element lists stay lists
         assert dict(actual["scalar"].attrs) == {"column-order": ["only_one"]}
         if zarr_format == 2:
             assert actual["X/data"].attrs["_ARRAY_DIMENSIONS"] == ["nnz"]
+            assert json.loads(fs.cat("scalar/.zarray")).get("attributes", {}) == {}
         else:
             assert actual["X/data"].metadata.dimension_names == ("nnz",)
 
-    def test_json(self, manifest_store, tmp_path):
-        import ujson
-
-        filepath = tmp_path / "refs.json"
-        assert manifest_store.to_kerchunk(filepath, format="json") is None
-        with open(filepath) as f:
-            assert ujson.load(f) == manifest_store.to_kerchunk()
-
-    def test_sharded_array_needs_zarr_format_3(self, tmp_path, local_registry):
-        import zarr
-
-        from virtualizarr.parsers import ZarrParser
+    def test_sharded_array(self, tmp_path, local_registry):
+        import fsspec
 
         root = zarr.open_group(tmp_path / "sharded.zarr", mode="w", zarr_format=3)
         root.create_array("a", data=np.arange(8), chunks=(2,), shards=(4,))
         manifest_store = ZarrParser()(
             url=f"file://{tmp_path}/sharded.zarr", registry=local_registry
         )
+
+        refs = manifest_store.to_kerchunk(zarr_format=3)
+        mapper = fsspec.filesystem("reference", fo=refs).get_mapper("")
+        actual = zarr.open_group(mapper, mode="r", zarr_format=3)
+        np.testing.assert_array_equal(actual["a"][...], np.arange(8))
+
         with pytest.raises(NotImplementedError, match="sharding"):
             manifest_store.to_kerchunk(zarr_format=2)
