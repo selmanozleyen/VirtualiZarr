@@ -1,7 +1,10 @@
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+import zarr
 from obspec_utils.registry import ObjectStoreRegistry
 from obstore.store import LocalStore
 from xarray import Dataset
@@ -9,7 +12,7 @@ from zarr.core.metadata.v2 import ArrayV2Metadata
 
 from virtualizarr.manifests import ChunkManifest, ManifestArray
 from virtualizarr.manifests.utils import create_v3_array_metadata
-from virtualizarr.parsers import KerchunkJSONParser, KerchunkParquetParser
+from virtualizarr.parsers import KerchunkJSONParser, KerchunkParquetParser, ZarrParser
 from virtualizarr.tests import requires_fastparquet, requires_kerchunk
 from virtualizarr.utils import convert_v3_to_v2_metadata, kerchunk_refs_as_json
 
@@ -614,3 +617,76 @@ def test_0d_loaded_variable_zarr_format_2():
     with pytest.warns(UserWarning, match="non-virtual"):
         refs = ds.vz.to_kerchunk(format="dict", zarr_format=2)
     assert "n/0" in refs["refs"]
+
+
+class TestManifestStoreToKerchunk:
+    """Writing a ManifestStore whose hierarchy xarray can't represent."""
+
+    @pytest.fixture
+    def manifest_store(self, tmp_path, local_registry):
+        root = zarr.open_group(tmp_path / "src.zarr", mode="w", zarr_format=3)
+        root.attrs["kind"] = "root"
+        csr = root.create_group("X")
+        csr.attrs.update({"encoding-type": "csr_matrix", "shape": [3, 4]})
+        csr.create_array(
+            "data",
+            data=np.arange(5, dtype="float32"),
+            chunks=(2,),
+            dimension_names=["nnz"],
+        )
+        csr.create_array("indptr", data=np.array([0, 2, 4, 5], dtype="int32"))
+        root.create_group("obsm/empty")
+        scalar = root.create_array("scalar", data=np.array(7, dtype="int64"))
+        scalar.attrs["column-order"] = ["only_one"]
+        return ZarrParser()(url=f"file://{tmp_path}/src.zarr", registry=local_registry)
+
+    @pytest.mark.parametrize(
+        "format, zarr_format",
+        [
+            ("dict", 2),
+            ("dict", 3),
+            ("json", 3),
+            pytest.param("parquet", 2, marks=[requires_kerchunk, requires_fastparquet]),
+        ],
+    )
+    def test_roundtrip(self, manifest_store, format, zarr_format, tmp_path):
+        import fsspec
+
+        filepath = None if format == "dict" else tmp_path / f"refs.{format}"
+        refs = manifest_store.to_kerchunk(
+            filepath, format=format, zarr_format=zarr_format
+        )
+
+        fs = fsspec.filesystem(
+            "reference", fo=refs or str(filepath), remote_protocol="file"
+        )
+        actual = zarr.open_group(fs.get_mapper(""), mode="r", zarr_format=zarr_format)
+        expected = zarr.open_group(tmp_path / "src.zarr", mode="r")
+        assert dict(actual.attrs) == {"kind": "root"}
+        assert list(actual["obsm"].group_keys()) == ["empty"]
+        assert dict(actual["X"].attrs) == dict(expected["X"].attrs)
+        for path in ["X/data", "X/indptr", "scalar"]:
+            np.testing.assert_array_equal(actual[path][...], expected[path][...])
+        assert dict(actual["scalar"].attrs) == {"column-order": ["only_one"]}
+        if zarr_format == 2:
+            assert actual["X/data"].attrs["_ARRAY_DIMENSIONS"] == ["nnz"]
+            assert json.loads(fs.cat("scalar/.zarray")).get("attributes", {}) == {}
+        else:
+            assert actual["X/data"].metadata.dimension_names == ("nnz",)
+
+    def test_sharded_array(self, tmp_path, local_registry):
+        import fsspec
+
+        root = zarr.open_group(tmp_path / "sharded.zarr", mode="w", zarr_format=3)
+        root.create_array("a", data=np.arange(8), chunks=(2,), shards=(4,))
+        manifest_store = ZarrParser()(
+            url=f"file://{tmp_path}/sharded.zarr", registry=local_registry
+        )
+
+        refs = manifest_store.to_kerchunk(zarr_format=3)
+        mapper = fsspec.filesystem("reference", fo=refs).get_mapper("")
+        actual = zarr.open_group(mapper, mode="r", zarr_format=3)
+        np.testing.assert_array_equal(actual["a"][...], np.arange(8))
+
+        with pytest.raises(NotImplementedError, match="sharding"):
+            manifest_store.to_kerchunk(zarr_format=2)

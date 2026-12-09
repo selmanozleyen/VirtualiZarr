@@ -3,7 +3,7 @@ from __future__ import annotations
 import warnings
 from collections.abc import AsyncGenerator, Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, TypeAlias
+from typing import TYPE_CHECKING, Literal, TypeAlias, overload
 from urllib.parse import urlparse
 
 from obspec_utils.registry import ObjectStoreRegistry
@@ -22,9 +22,13 @@ from virtualizarr.manifests.group import ManifestGroup
 from virtualizarr.manifests.utils import manifest_chunk_shape, parse_manifest_index
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from obstore.store import (
         ObjectStore,
     )
+
+    from virtualizarr.types.kerchunk import KerchunkStoreRefs
 
     StoreDict: TypeAlias = dict[str, ObjectStore]
 
@@ -315,6 +319,64 @@ class ManifestStore(Store):
     def supports_consolidated_metadata(self) -> bool:
         # docstring inherited
         return False
+
+    @overload
+    def to_kerchunk(
+        self,
+        filepath: None = None,
+        format: Literal["dict"] = "dict",
+        record_size: int = 100_000,
+        categorical_threshold: int = 10,
+        *,
+        zarr_format: Literal[2, 3] = 2,
+    ) -> KerchunkStoreRefs: ...
+
+    @overload
+    def to_kerchunk(
+        self,
+        filepath: str | Path,
+        format: Literal["json", "parquet"],
+        record_size: int = 100_000,
+        categorical_threshold: int = 10,
+        *,
+        zarr_format: Literal[2, 3] = 2,
+    ) -> None: ...
+
+    def to_kerchunk(
+        self,
+        filepath: str | Path | None = None,
+        format: Literal["dict", "json", "parquet"] = "dict",
+        record_size: int = 100_000,
+        categorical_threshold: int = 10,
+        *,
+        zarr_format: Literal[2, 3] = 2,
+    ) -> KerchunkStoreRefs | None:
+        """
+        Serialize every group and array in this store into the kerchunk references format.
+
+        Unlike [to_virtual_dataset][virtualizarr.manifests.ManifestStore.to_virtual_dataset]
+        followed by `.vz.to_kerchunk`, this does not go through xarray, so it also works for
+        Zarr hierarchies that xarray can't represent, such as arrays without dimension names.
+        The parameters are the same as for
+        [to_kerchunk][virtualizarr.accessor.VirtualiZarrDatasetAccessor.to_kerchunk].
+        To read parquet references of a store with subgroups with fsspec's reference
+        filesystem, pass it `remote_protocol`; without it, fsspec can fail to find arrays
+        in subgroups.
+        """
+        from virtualizarr.writers.kerchunk import (
+            _manifest_group_to_kerchunk_refs,
+            write_kerchunk_refs,
+        )
+
+        refs = _manifest_group_to_kerchunk_refs(self._group, zarr_format=zarr_format)
+        return write_kerchunk_refs(
+            refs,
+            filepath=filepath,
+            format=format,
+            record_size=record_size,
+            categorical_threshold=categorical_threshold,
+            zarr_format=zarr_format,
+        )
 
     def to_virtual_dataset(
         self,
