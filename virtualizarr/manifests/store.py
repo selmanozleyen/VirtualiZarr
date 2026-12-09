@@ -22,6 +22,9 @@ from virtualizarr.manifests.group import ManifestGroup
 from virtualizarr.manifests.utils import manifest_chunk_shape, parse_manifest_index
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
+    from icechunk import IcechunkStore  # type: ignore[import-not-found]
     from obstore.store import (
         ObjectStore,
     )
@@ -315,6 +318,66 @@ class ManifestStore(Store):
     def supports_consolidated_metadata(self) -> bool:
         # docstring inherited
         return False
+
+    def to_icechunk(
+        self,
+        store: IcechunkStore,
+        *,
+        group: str | None = None,
+        mode: Literal["w", "w-", "a"] | None = None,
+        validate_containers: bool = True,
+        last_updated_at: datetime | None = None,
+    ) -> None:
+        """
+        Write every group and array in this store to an Icechunk store as plain Zarr nodes.
+
+        Unlike [to_virtual_datatree][virtualizarr.manifests.ManifestStore.to_virtual_datatree]
+        followed by ``.vz.to_icechunk``, this does not go through xarray, so it works for any
+        Zarr hierarchy: arrays need no dimension names, arrays in one group can have unrelated
+        shapes, and group and array attributes are written exactly as they are.
+
+        Parameters
+        ----------
+        store
+            Store to write to, which must not be read-only.
+        group
+            Path of the group in ``store`` to write the root of this store to.
+            Defaults to the root of ``store``.
+        mode
+            How to handle existing groups:
+
+            - ``"w-"``: raise if a group already exists.
+            - ``"w"``: replace existing groups.
+            - ``"a"``: write into existing groups; existing arrays must have the same metadata,
+              and attributes are merged.
+            - ``None`` (default): equivalent to ``"w-"``.
+        validate_containers
+            If ``True``, raise if any virtual chunks refer to locations that don't
+            match any existing virtual chunk container set on this Icechunk repository.
+        last_updated_at
+            The time at which the virtual references were last updated. When specified,
+            Icechunk raises when reading a virtual chunk that was modified in storage after
+            this time.
+
+        Raises
+        ------
+        ContainsGroupError
+            If ``mode`` is ``"w-"`` and a group already exists.
+        ValueError
+            If the store is read-only, if a virtual chunk refers to a location outside the
+            virtual chunk containers, or if ``mode`` is ``"a"`` and an existing array has
+            different metadata.
+        """
+        from virtualizarr.writers.icechunk import _manifest_group_to_icechunk
+
+        _manifest_group_to_icechunk(
+            self._group,
+            store,
+            group=group,
+            mode=mode,
+            validate_containers=validate_containers,
+            last_updated_at=last_updated_at,
+        )
 
     def to_virtual_dataset(
         self,

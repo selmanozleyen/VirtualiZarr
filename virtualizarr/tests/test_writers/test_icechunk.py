@@ -1289,3 +1289,121 @@ def test_concat_sharded_arrays_along_new_dim_roundtrip_icechunk(
     npt.assert_array_equal(
         roundtrip["data"].values, xr.concat(datasets, dim="time")["data"].values
     )
+
+
+class TestManifestStoreToIcechunk:
+    @pytest.fixture
+    def non_xarray_hierarchy(self, tmp_path: Path) -> str:
+        """A Zarr hierarchy xarray can't represent: no dimension names, unrelated shapes."""
+        filepath = str(tmp_path / "src" / "hierarchy.zarr")
+        root = zarr.open_group(
+            filepath, mode="w", zarr_format=3, attributes={"kind": "root"}
+        )
+        sparse = root.create_group(
+            "sparse", attributes={"encoding-type": "csr_matrix", "shape": [3, 4]}
+        )
+        sparse.create_array("data", data=np.arange(5, dtype="float32"), chunks=(2,))
+        sparse.create_array("indptr", data=np.array([0, 2, 4, 5], dtype="int32"))
+        root.create_group("empty")
+        root.create_array(
+            "scalar",
+            data=np.array(7, dtype="int64"),
+            attributes={"column-order": ["only_one"]},
+        )
+        return filepath
+
+    @pytest.fixture
+    def parse(self, local_registry):
+        return lambda filepath: ZarrParser()(
+            url=f"file://{filepath}", registry=local_registry
+        )
+
+    def test_roundtrip(
+        self, icechunk_repo: "Repository", non_xarray_hierarchy: str, parse
+    ) -> None:
+        session = icechunk_repo.writable_session("main")
+        parse(non_xarray_hierarchy).to_icechunk(session.store)
+        session.commit("write manifest store")
+
+        store = icechunk_repo.readonly_session("main").store
+        expected = zarr.open_group(non_xarray_hierarchy, mode="r")
+        actual = zarr.open_group(store, mode="r")
+        assert dict(actual.attrs) == {"kind": "root"}
+        assert sorted(actual.group_keys()) == ["empty", "sparse"]
+        assert dict(actual["sparse"].attrs) == dict(expected["sparse"].attrs)
+        for path in ["sparse/data", "sparse/indptr", "scalar"]:
+            arr = zarr.open_array(store, path=path, mode="r")
+            ref = zarr.open_array(non_xarray_hierarchy, path=path, mode="r")
+            npt.assert_array_equal(arr[...], ref[...])
+            assert arr.metadata.to_dict().get("dimension_names") is None
+        assert zarr.open_array(store, path="sparse/data", mode="r").chunks == (2,)
+        # one-element lists stay lists
+        assert actual["scalar"].attrs["column-order"] == ["only_one"]
+
+    def test_write_to_subgroup(
+        self, icechunk_filestore: "IcechunkStore", non_xarray_hierarchy: str, parse
+    ) -> None:
+        parse(non_xarray_hierarchy).to_icechunk(icechunk_filestore, group="a/b")
+
+        actual = zarr.open_array(icechunk_filestore, path="a/b/sparse/indptr", mode="r")
+        npt.assert_array_equal(actual[...], [0, 2, 4, 5])
+
+    def test_existing_group_raises_by_default(
+        self, icechunk_filestore: "IcechunkStore", non_xarray_hierarchy: str, parse
+    ) -> None:
+        ms = parse(non_xarray_hierarchy)
+        ms.to_icechunk(icechunk_filestore)
+        with pytest.raises(ContainsGroupError):
+            ms.to_icechunk(icechunk_filestore)
+
+    def test_mode_w_replaces_existing_group(
+        self, icechunk_filestore: "IcechunkStore", non_xarray_hierarchy: str, parse
+    ) -> None:
+        zarr.open_group(icechunk_filestore, mode="w").create_group("stale")
+        parse(non_xarray_hierarchy).to_icechunk(icechunk_filestore, mode="w")
+
+        actual = zarr.open_group(icechunk_filestore, mode="r")
+        assert sorted(actual.group_keys()) == ["empty", "sparse"]
+
+    def test_read_only_store_raises(
+        self, icechunk_repo: "Repository", non_xarray_hierarchy: str, parse
+    ) -> None:
+        store = icechunk_repo.readonly_session("main").store
+        with pytest.raises(ValueError, match="read-only"):
+            parse(non_xarray_hierarchy).to_icechunk(store)
+
+    def test_raise_if_zero_chunk_containers(
+        self,
+        icechunk_repo_no_chunk_container: "Repository",
+        non_xarray_hierarchy: str,
+        parse,
+    ) -> None:
+        session = icechunk_repo_no_chunk_container.writable_session("main")
+        with pytest.raises(ValueError, match="No Virtual Chunk Containers set"):
+            parse(non_xarray_hierarchy).to_icechunk(session.store)
+        assert not session.has_uncommitted_changes, session.status()
+
+    def test_validates_arrays_in_subgroups(
+        self, icechunk_repo_no_chunk_container: "Repository", tmp_path: Path, parse
+    ) -> None:
+        filepath = str(tmp_path / "src" / "nested.zarr")
+        root = zarr.open_group(filepath, mode="w", zarr_format=3)
+        root.create_group("a").create_group("b").create_array("x", data=np.arange(3))
+
+        session = icechunk_repo_no_chunk_container.writable_session("main")
+        with pytest.raises(ValueError, match="No Virtual Chunk Containers set"):
+            parse(filepath).to_icechunk(session.store)
+
+    def test_last_updated_at_applies_to_arrays_in_subgroups(
+        self, icechunk_filestore: "IcechunkStore", non_xarray_hierarchy: str, parse
+    ) -> None:
+        from icechunk import IcechunkError
+
+        # the source chunks are newer than this, so Icechunk must refuse to read them
+        long_ago = datetime(2000, 1, 1, tzinfo=timezone.utc)
+        parse(non_xarray_hierarchy).to_icechunk(
+            icechunk_filestore, last_updated_at=long_ago
+        )
+
+        with pytest.raises(IcechunkError):
+            zarr.open_array(icechunk_filestore, path="sparse/data", mode="r")[...]
